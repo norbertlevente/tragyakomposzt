@@ -10,7 +10,8 @@
 #   --domain D        Apex domain to check (required).
 #   --ns LIST         Comma-separated nameservers the domain should move to (required).
 #   --old-ns HOST     A nameserver of the old provider. Mail records (MX, SPF/TXT,
-#                     DMARC) of the old zone are compared with the new zone.
+#                     DMARC) of the old zone are compared with the new zone. A lookup
+#                     that fails on either side is a FAIL, never "no record".
 #   --pre             Before the cutover: check only the new zone at its own
 #                     nameservers. Skips the delegation, public-resolver and HTTPS checks.
 #   --expect-text S   Text that the HTTPS response body of every name must contain.
@@ -28,24 +29,39 @@ CURL="${CURL:-curl}"
 domain="" ns_list="" old_ns="" pre=0 expect_text="" resolver="1.1.1.1" hosts=""
 fails=0 warns=0
 
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+# need OPTION ARGS...: the option must be followed by a value. Without this
+# check a trailing "--domain" makes "shift 2" fail and the loop never ends.
+need() {
+  if [ $# -lt 2 ]; then
+    echo "missing value for $1" >&2; usage
+  fi
+  case "$2" in
+    --*) echo "missing value for $1 (got option $2)" >&2; usage ;;
+  esac
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --domain) domain="${2:-}"; shift 2 ;;
-    --ns) ns_list="${2:-}"; shift 2 ;;
-    --old-ns) old_ns="${2:-}"; shift 2 ;;
+    --domain) need "$@"; domain="$2"; shift 2 ;;
+    --ns) need "$@"; ns_list="$2"; shift 2 ;;
+    --old-ns) need "$@"; old_ns="$2"; shift 2 ;;
     --pre) pre=1; shift ;;
-    --expect-text) expect_text="${2:-}"; shift 2 ;;
-    --resolver) resolver="${2:-}"; shift 2 ;;
-    --hosts) hosts="${2:-}"; shift 2 ;;
+    --expect-text) need "$@"; expect_text="$2"; shift 2 ;;
+    --resolver) need "$@"; resolver="$2"; shift 2 ;;
+    --hosts) need "$@"; hosts="$2"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "unknown option: $1" >&2; usage ;;
   esac
 done
 [ -n "$domain" ] && [ -n "$ns_list" ] || usage
 
-norm() { tr 'A-Z' 'a-z' | sed 's/\.$//' | grep -v '^$' | sort -u; }
+tmp=""
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM
+
+norm() { tr '[:upper:]' '[:lower:]' | sed 's/\.$//' | grep -v '^$' | sort -u; }
 domain=$(printf '%s\n' "$domain" | norm)
 expected_ns=$(printf '%s\n' "$ns_list" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | norm)
 [ -n "$hosts" ] || hosts="$domain,www.$domain"
@@ -76,18 +92,54 @@ is_private() {
     10.*|127.*|0.*|169.254.*|192.168.*) return 0 ;;
     172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
     100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
-    [Ff][CcDd]*:*|[Ff][Ee]80:*|::1) return 0 ;;
+    # ULA fc00::/7, link-local fe80::/10, unspecified, loopback.
+    [Ff][CcDd]*:*|[Ff][Ee][89AaBb]*:*|::|::1) return 0 ;;
   esac
   return 1
 }
 
-# check_name HOST SERVER LABEL [norec]
+# lookup TYPE NAME SERVER
+# One non-recursive query. It tells a failed lookup apart from a record that
+# does not exist, so "no answer" is never read as "no record". Sets:
+#   lk_state  ok     - authoritative answer with records (lk_data)
+#             absent - authoritative NOERROR (no data) or NXDOMAIN
+#             error  - no reply, REFUSED, SERVFAIL, or a non-authoritative answer
+#   lk_data   the records as normalised "TYPE rdata" lines (TTL left out, so two
+#             servers with different TTLs still compare equal)
+#   lk_why    a short reason for absent and error
+lookup() {
+  lk_state=error lk_data="" lk_why=""
+  lk_out=$("$DIG" +time=3 +tries=2 +norec +noall +comments +answer +nottlid +nocl "$1" "$2" @"$3" 2>&1)
+  lk_rc=$?
+  lk_status=$(printf '%s\n' "$lk_out" | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1)
+  if [ -z "$lk_status" ]; then
+    lk_why="no reply (dig exit $lk_rc$(printf '%s\n' "$lk_out" | grep -v '^$' | head -1 | sed 's/^;* */: /'))"
+    return
+  fi
+  case "$lk_status" in
+    NOERROR|NXDOMAIN) ;;
+    *) lk_why="status $lk_status"; return ;;
+  esac
+  if ! printf '%s\n' "$lk_out" | grep -Eq 'flags:[^;]* aa[ ;]'; then
+    lk_why="status $lk_status but not authoritative (no aa flag): $3 does not serve this zone"
+    return
+  fi
+  lk_data=$(printf '%s\n' "$lk_out" | grep -v '^;' \
+    | sed -E 's/^[^[:space:]]+[[:space:]]+//; s/^([[:alnum:]]+)[[:space:]]+/\1 /' | norm)
+  if [ -n "$lk_data" ]; then
+    lk_state=ok
+  else
+    lk_state=absent lk_why="$lk_status, no record"
+  fi
+}
+
+# check_name HOST SERVER LABEL [DIG_OPTION...]
 # Resolves A and AAAA of HOST at SERVER. A name passes when it has at least one
 # public address and no private one. A CNAME to *.cfargotunnel.com in the answer
 # means the record is not proxied: visitors cannot reach a tunnel that way.
 check_name() {
-  host="$1" server="$2" label="$3" flag="${4:-}"
-  answers=$( { dq $flag +short A "$host" @"$server"; dq $flag +short AAAA "$host" @"$server"; } | norm)
+  host="$1" server="$2" label="$3"; shift 3
+  answers=$( { dq "$@" +short A "$host" @"$server"; dq "$@" +short AAAA "$host" @"$server"; } | norm)
   # IPv4 literals, or anything with a colon (IPv6). Host names have neither form.
   addrs=$(printf '%s\n' "$answers" | grep -E '^([0-9]+\.){3}[0-9]+$|^[0-9a-f:]*:[0-9a-f:]*$' || true)
   if printf '%s\n' "$answers" | grep -q 'cfargotunnel\.com$'; then
@@ -139,21 +191,37 @@ for h in $(printf '%s' "$hosts" | tr ',' ' '); do
   check_name "$h" "$first_ns" "new zone" +norec
 done
 
-# 3. Mail records: the new zone must keep what the old zone has.
+# 3. Mail records: the new zone must keep what the old zone has. A lookup
+# that fails on either side is a FAIL: an empty answer from a server that did
+# not answer must not count as "both zones have no MX".
+show() { if [ -n "$1" ]; then printf '%s\n' "$1" | oneline; else echo none; fi; }
 if [ -n "$old_ns" ]; then
-  for pair in "MX $domain" "TXT $domain" "TXT _dmarc.$domain"; do
-    set -- $pair
-    old=$(dq +norec +short "$1" "$2" @"$old_ns" | norm)
-    new=$(dq +norec +short "$1" "$2" @"$first_ns" | norm)
-    if [ "$old" = "$new" ]; then
-      pass "mail $1 $2: same in old and new zone [$(printf '%s\n' "$new" | oneline)]"
-    else
-      fail "mail $1 $2: old [$(printf '%s\n' "$old" | oneline)] new [$(printf '%s\n' "$new" | oneline)]"
-    fi
-  done
+  lookup SOA "$domain" "$old_ns"
+  if [ "$lk_state" != ok ]; then
+    fail "mail: old nameserver $old_ns gives no authoritative SOA for $domain (${lk_why:-no SOA record}); mail records not compared"
+  else
+    for rr in "MX $domain" "TXT $domain" "TXT _dmarc.$domain"; do
+      rtype=${rr%% *} rname=${rr#* }
+      lookup "$rtype" "$rname" "$old_ns"; o_state=$lk_state o_data=$lk_data o_why=$lk_why
+      lookup "$rtype" "$rname" "$first_ns"; n_state=$lk_state n_data=$lk_data n_why=$lk_why
+      if [ "$o_state" = error ]; then
+        fail "mail $rtype $rname: lookup at old $old_ns failed ($o_why)"
+      elif [ "$n_state" = error ]; then
+        fail "mail $rtype $rname: lookup at new $first_ns failed ($n_why)"
+      elif [ "$o_data" = "$n_data" ]; then
+        pass "mail $rtype $rname: same in old and new zone [$(show "$n_data")]"
+      else
+        fail "mail $rtype $rname: old [$(show "$o_data")] new [$(show "$n_data")]"
+      fi
+    done
+  fi
 else
-  mx=$(dq +norec +short MX "$domain" @"$first_ns" | norm)
-  info "MX in new zone: [$(printf '%s\n' "$mx" | oneline)]"
+  lookup MX "$domain" "$first_ns"
+  if [ "$lk_state" = error ]; then
+    warn "MX in new zone: lookup failed ($lk_why)"
+  else
+    info "MX in new zone: [$(show "$lk_data")]"
+  fi
 fi
 
 if [ $pre = 0 ]; then
@@ -176,20 +244,27 @@ if [ $pre = 0 ]; then
     check_name "$h" "$resolver" "resolver $resolver"
   done
 
-  # 6. HTTPS.
-  body=$(mktemp "${TMPDIR:-/tmp}/verify-site.XXXXXX")
-  for h in $(printf '%s' "$hosts" | tr ',' ' '); do
-    res=$("$CURL" -sS -L --max-redirs 5 --max-time 15 -o "$body" -w '%{http_code} %{url_effective}' "https://$h/" 2>&1 | tail -1)
-    code=${res%% *}
-    if [ "$code" != "200" ]; then
-      fail "https $h: $res"
-    elif [ -n "$expect_text" ] && ! grep -qF -- "$expect_text" "$body"; then
-      fail "https $h: 200 but the expected text is missing (${res#* })"
-    else
-      pass "https $h: 200 (${res#* })"
-    fi
-  done
-  rm -f "$body"
+  # 6. HTTPS. curl's exit code and its error text are checked on their own:
+  # a 200 status with a broken transfer (exit 18, 28...) is a FAIL too.
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/verify-site.XXXXXX") || { fail "https: cannot create a temp dir"; tmp=""; }
+  if [ -n "$tmp" ]; then
+    for h in $(printf '%s' "$hosts" | tr ',' ' '); do
+      : > "$tmp/body"; : > "$tmp/err"
+      res=$("$CURL" -sS -L --max-redirs 5 --max-time 15 -o "$tmp/body" -w '%{http_code} %{url_effective}' "https://$h/" 2>"$tmp/err")
+      rc=$?
+      code=${res%% *}
+      err=$(grep -v '^$' "$tmp/err" | tail -1)
+      if [ $rc -ne 0 ]; then
+        fail "https $h: curl exit $rc, status ${code:-none}: ${err:-no error text}"
+      elif [ "$code" != "200" ]; then
+        fail "https $h: $res"
+      elif [ -n "$expect_text" ] && ! grep -qF -- "$expect_text" "$tmp/body"; then
+        fail "https $h: 200 but the expected text is missing (${res#* })"
+      else
+        pass "https $h: 200 (${res#* })"
+      fi
+    done
+  fi
 fi
 
 echo "== result: $fails FAIL, $warns WARN"
